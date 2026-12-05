@@ -6,27 +6,35 @@ import os
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from pydantic import BaseModel, Field
-
 from .calibration import CalibrationError, CalibrationManager, SimulatedFault
 from .ledger import ActivationLedger, chunk_rows_for
 from .model import (
     EPS,
     FEATURE_DIM,
+    N_CLASSES,
     HEAD_B,
     HEAD_W,
-    N_CLASSES,
     StatsStore,
     bn1_relu_block,
     bn2_block,
 )
+from .split import SplitError, SplitManager
 
 MAX_ACTIVATION_ROWS = int(os.environ.get("MAX_ACTIVATION_ROWS", "1024"))
 TEMP_DIR = Path(os.environ.get("TEMP_DIR", "/tmp/bn_calib_tmp"))
+STATE_DIR = Path(os.environ.get("STATE_DIR", "/tmp/bn_split_state"))
+CREDENTIAL_TTL_SECONDS = int(os.environ.get("CREDENTIAL_TTL_SECONDS", "30"))
 
 store = StatsStore()
 manager = CalibrationManager(store, TEMP_DIR, MAX_ACTIVATION_ROWS)
+split = SplitManager(
+    store,
+    STATE_DIR,
+    MAX_ACTIVATION_ROWS,
+    default_ttl=CREDENTIAL_TTL_SECONDS,
+)
 
 app = FastAPI(
     title="BN recalibration service",
@@ -47,6 +55,15 @@ class FinalizeRequest(BaseModel):
     # Demo-only fault injection: raise after layer-1 statistics are done,
     # before anything is committed.
     fail_after_layer1: bool = False
+
+
+class ClaimRequest(BaseModel):
+    # Optional per-claim TTL override (seconds); bounded server-side.
+    ttl_seconds: int | None = None
+
+
+class ShardRequest(BaseModel):
+    activations: list[list[float]] = Field(min_length=1)
 
 
 def _check_dims(features: list[list[float]]) -> None:
@@ -72,6 +89,7 @@ def model_info() -> dict:
         "eps": EPS,
         "max_activation_rows": MAX_ACTIVATION_ROWS,
         "chunk_rows": chunk_rows_for(MAX_ACTIVATION_ROWS),
+        "credential_ttl_seconds": CREDENTIAL_TTL_SECONDS,
         "bn1": {"mean": stats.mean1.tolist(), "var": stats.var1.tolist()},
         "bn2": {"mean": stats.mean2.tolist(), "var": stats.var2.tolist()},
     }
@@ -150,3 +168,56 @@ def calibration_abort(session_id: str) -> dict:
         return manager.abort(session_id)
     except CalibrationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------- split inference
+@app.post("/split/claim", status_code=201)
+def split_claim(req: ClaimRequest = Body(default_factory=ClaimRequest)) -> dict:
+    """Station claims front-stage params + a credential with an expiry."""
+    try:
+        return split.claim(req.ttl_seconds)
+    except SplitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/split/jobs/{credential}/shards")
+def split_add_shard(credential: str, req: ShardRequest) -> dict:
+    """Station streams one BN1+ReLU activation shard back under the credential.
+
+    Unknown/expired credentials are refused for new shards; accepted shards
+    stay persisted and can always be computed to a result.
+    """
+    if any(len(row) != FEATURE_DIM for row in req.activations):
+        raise HTTPException(
+            status_code=400,
+            detail=f"every activation row must have exactly {FEATURE_DIM} channels",
+        )
+    try:
+        return split.add_shard(credential, req.activations)
+    except SplitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.post("/split/jobs/{credential}/result")
+def split_result(credential: str) -> dict:
+    """Back-stage inference over all accepted shards with pinned stats."""
+    try:
+        return split.result(credential)
+    except SplitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.get("/split/jobs/{credential}")
+def split_status(credential: str) -> dict:
+    try:
+        return split.status(credential)
+    except SplitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@app.delete("/split/jobs/{credential}")
+def split_delete(credential: str) -> dict:
+    try:
+        return split.delete(credential)
+    except SplitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

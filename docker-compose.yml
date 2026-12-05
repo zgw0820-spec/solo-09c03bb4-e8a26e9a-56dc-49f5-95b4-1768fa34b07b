@@ -11,9 +11,16 @@ services:
       # temp-file spilling even with modest batches (chunk_rows = (64-8)//3 = 18).
       MAX_ACTIVATION_ROWS: "64"
       TEMP_DIR: /data/tmp
+      # Split-inference credentials and accepted shards survive restarts
+      # because they live on a named volume.
+      STATE_DIR: /data/state
+      # Short default TTL so the credential-expiry demo does not wait long.
+      CREDENTIAL_TTL_SECONDS: "30"
     volumes:
       - calib_tmp:/data/tmp
+      - split_state:/data/state
     restart: unless-stopped
 
 volumes:
   calib_tmp:
+  split_state:

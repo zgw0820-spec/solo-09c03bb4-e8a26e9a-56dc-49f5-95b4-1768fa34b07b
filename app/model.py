@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -37,6 +38,24 @@ class BNStats:
     var1: np.ndarray
     mean2: np.ndarray
     var2: np.ndarray
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-friendly snapshot used to pin stats inside a credential."""
+        return {
+            "mean1": self.mean1.tolist(),
+            "var1": self.var1.tolist(),
+            "mean2": self.mean2.tolist(),
+            "var2": self.var2.tolist(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "BNStats":
+        return cls(
+            mean1=np.asarray(data["mean1"], dtype=np.float64),
+            var1=np.asarray(data["var1"], dtype=np.float64),
+            mean2=np.asarray(data["mean2"], dtype=np.float64),
+            var2=np.asarray(data["var2"], dtype=np.float64),
+        )
 
 
 class StatsStore:
